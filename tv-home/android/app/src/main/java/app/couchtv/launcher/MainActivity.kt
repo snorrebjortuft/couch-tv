@@ -102,6 +102,7 @@ class MainActivity : Activity() {
         io.execute { warmApps() }
         askWatchNextPermission()
         Doorbell.start(this)   // smart home (optional): nothing happens unless a doorbell is set up
+        WatchKeeper.schedule(applicationContext)   // keeps the watch on if the TV ends the app in the background
         FireWatch.ensure(this)   // Fire TV only, and only once a computer has switched it on
         main.postDelayed({ FireWatch.rebindIfUnbound(applicationContext) }, 10_000L)   // listed but not bound after a force-stop
         // At power-on the page is often asked for before Wi-Fi is up: try again the moment it is.
@@ -142,11 +143,27 @@ class MainActivity : Activity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        // For measuring the page from a computer (chrome://inspect over adb): only when asked for, never by default.
+        if (intent.hasExtra("webview_debug")) runCatching { WebView.setWebContentsDebuggingEnabled(intent.getBooleanExtra("webview_debug", false)) }
         if (intent.hasExtra("bridge") || intent.hasExtra("config_b64")) {
             readExtras(intent)
             pageReady = false
             offline = false
             connect()
+            return
+        }
+        // The on-TV app asks for the black Screen off mode (its "turn off" with the off mode set to screen_off),
+        // and later for the picture back. The TV itself stays on and on the network.
+        if (intent.getBooleanExtra("ask_listen", false)) {
+            main.postDelayed({ js("window.AskUI && AskUI.open(true)") }, 300)
+            return
+        }
+        if (intent.getBooleanExtra("screen_off", false)) {
+            main.postDelayed({ js("window.tv && tv.screenOff && tv.screenOff()") }, 400)
+            return
+        }
+        if (intent.getBooleanExtra("wake_screen", false)) {
+            main.postDelayed({ js("window.tv && tv.wakeScreen && tv.wakeScreen()") }, 250)
             return
         }
         // The remote's gear button, caught by KeyWatch: open the gear menu (a moment's wait in case
@@ -198,6 +215,18 @@ class MainActivity : Activity() {
         js("window.tv && tv.pause && tv.pause()")   // the video background stops while an app is in front
     }
 
+    private fun openAskScreenAllowed() = runCatching { packageManager.getPackageInfo("dev.couchtv.ontv", 0); true }.getOrDefault(false)
+
+    private fun openAskScreen(): Boolean = runCatching {
+        startActivity(Intent().setClassName("dev.couchtv.ontv", "dev.couchtv.ontv.AskActivity").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); true
+    }.getOrDefault(false)
+
+    private val ASK_LISTEN = 7731
+    private val BACK_HOLD_MS = 2000L
+    private fun backHoldOn() = getSharedPreferences("couchtv", MODE_PRIVATE).getBoolean("back_hold", true)
+    private val FLAGS = setOf("mic_ask", "ontv_keepalive", "watch_keepalive", "back_hold")
+    private var backHoldDone = false
+
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         // Every kind of remote: game controller A, Select and the number pad's Enter count as OK,
         // controller B and Escape as BACK. The page then only has to know OK and BACK.
@@ -209,6 +238,12 @@ class MainActivity : Activity() {
         if (same != null) {
             return dispatchKeyEvent(KeyEvent(event.downTime, event.eventTime, event.action, same, event.repeatCount,
                 event.metaState, event.deviceId, event.scanCode, event.flags, event.source))
+        }
+        // The remote's voice or assistant button, while couch-tv is in front: Ask on the TV (only where the
+        // on-TV app is installed; the key goes on to the system otherwise).
+        if ((event.keyCode == KeyEvent.KEYCODE_VOICE_ASSIST || event.keyCode == KeyEvent.KEYCODE_ASSIST) && openAskScreenAllowed()) {
+            if (event.action == KeyEvent.ACTION_UP) openAskScreen()
+            return true
         }
         // The remote's Settings/gear key: couch-tv's own gear menu (Home settings or TV settings).
         // The WebView does not pass KEYCODE_SETTINGS on to the page, so it is caught here.
@@ -224,8 +259,23 @@ class MainActivity : Activity() {
             KeyEvent.KEYCODE_CHANNEL_DOWN, KeyEvent.KEYCODE_LAST_CHANNEL, KeyEvent.KEYCODE_TV_INPUT -> return false
         }
         // The home screen never exits on BACK; the page decides what BACK means.
+        // Hold BACK for about two seconds: the TV's own home opens and stays (the Home button watch rests for
+        // a minute), the way out when couch-tv is in the way. A normal BACK press is unchanged.
         if (event.keyCode == KeyEvent.KEYCODE_BACK) {
-            if (event.action == KeyEvent.ACTION_UP && pageReady) js("window.tv && tv.back()")
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                if (event.repeatCount == 0) backHoldDone = false
+                if (!backHoldDone && backHoldOn() && event.eventTime - event.downTime >= BACK_HOLD_MS) {
+                    backHoldDone = true
+                    FireWatch.restFor(60_000L)
+                    CrashGuard.openStockHome(this)
+                }
+                return true
+            }
+            if (event.action == KeyEvent.ACTION_UP) {
+                val wasHold = backHoldDone
+                backHoldDone = false
+                if (!wasHold && pageReady) js("window.tv && tv.back()")
+            }
             return true
         }
         return super.dispatchKeyEvent(event)
@@ -544,6 +594,41 @@ class MainActivity : Activity() {
         return type
     }
 
+    private var listenId = 0
+    private var recognizer: android.speech.SpeechRecognizer? = null
+
+    private fun startOwnListening(id: Int) {
+        recognizer?.destroy()
+        val r = android.speech.SpeechRecognizer.createSpeechRecognizer(this)
+        recognizer = r
+        r.setRecognitionListener(object : android.speech.RecognitionListener {
+            override fun onReadyForSpeech(p: Bundle?) {}
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(v: Float) { js("window.AskUI && AskUI.level(${"%.1f".format(java.util.Locale.US, v)})") }
+            override fun onBufferReceived(b: ByteArray?) {}
+            override fun onEndOfSpeech() {}
+            override fun onEvent(t: Int, p: Bundle?) {}
+            override fun onError(e: Int) { js("window.AskUI && AskUI.heard($id, \"\")"); recognizer?.destroy(); recognizer = null }
+            override fun onPartialResults(p: Bundle?) {
+                val t = p?.getStringArrayList(android.speech.SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: return
+                js("window.AskUI && AskUI.partial(${JSONObject.quote(t)})")
+            }
+            override fun onResults(res: Bundle?) {
+                val t = res?.getStringArrayList(android.speech.SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
+                js("window.AskUI && AskUI.heard($id, ${JSONObject.quote(t)})")
+                recognizer?.destroy(); recognizer = null
+            }
+        })
+        r.startListening(Intent(android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+            .putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE_MODEL, android.speech.RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            .putExtra(android.speech.RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            .putExtra(android.speech.RecognizerIntent.EXTRA_MAX_RESULTS, 1))
+    }
+
+    private fun askCall(method: String, arg: String): android.os.Bundle = runCatching {
+        contentResolver.call(android.net.Uri.parse("content://dev.couchtv.ontv.ask"), method, arg, null)
+    }.getOrNull() ?: android.os.Bundle().apply { putString("error", "Ask is not available. Is the on-TV app installed?") }
+
     private fun js(code: String) {
         web?.takeIf { pageReady }?.evaluateJavascript(code, null)
     }
@@ -667,6 +752,57 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun openInputs(): Boolean = inputsIntent()?.let { start(it) } ?: false
 
+        // Ask on the TV with the remote: the on-TV app's Ask screen (voice or the remote's keyboard).
+        @JavascriptInterface
+        fun canOpenAsk(): Boolean = runCatching { packageManager.getPackageInfo("dev.couchtv.ontv", 0); true }.getOrDefault(false)
+
+        @JavascriptInterface
+        fun openAsk(): Boolean = openAskScreen()
+
+        // Ask drawn by the home page itself: the page sends the request, the on-TV app's AI answers, the page shows it.
+        // Calls the on-TV app's provider (same signing key only) off the main thread and hands the answer back to
+        // window.AskUI.result(id, json, error).
+        @JavascriptInterface
+        fun askRun(id: Int, text: String) {
+            Thread {
+                val r = askCall("ask", text)
+                main.post { js("window.AskUI && AskUI.result($id, ${JSONObject.quote(r.getString("json") ?: "")}, ${JSONObject.quote(r.getString("error") ?: "")})") }
+            }.start()
+        }
+
+        @JavascriptInterface
+        fun askPlay(json: String) {
+            Thread {
+                val r = askCall("play", json)
+                val err = r.getString("error") ?: ""
+                main.post { js("window.AskUI && AskUI.played(${JSONObject.quote(err)})") }
+            }.start()
+        }
+
+        /**
+         * Listens with the TV's speech recognizer, if it has one. With the microphone permission it listens without
+         * a dialog of its own and the page shows the words as they come (AskUI.partial, AskUI.level, AskUI.heard);
+         * without it, the system's own listening window is used. Returns false when there is no recognizer.
+         */
+        @JavascriptInterface
+        fun askListen(id: Int): Boolean {
+            listenId = id
+            if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED &&
+                android.speech.SpeechRecognizer.isRecognitionAvailable(this@MainActivity)) {
+                main.post { startOwnListening(id) }
+                return true
+            }
+            val i = Intent(android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                .putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE_MODEL, android.speech.RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                .putExtra(android.speech.RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            if (packageManager.queryIntentActivities(i, 0).isEmpty()) return false
+            main.post { runCatching { startActivityForResult(i, ASK_LISTEN) } }
+            return true
+        }
+
+        @JavascriptInterface
+        fun askStopListening() { main.post { recognizer?.stopListening() } }
+
         // Screen off / Audio-only mode: drops window backlight override to 0f on Android TV
         // while soundscapes, Spotify or background media continue playing.
         @JavascriptInterface
@@ -762,6 +898,20 @@ class MainActivity : Activity() {
             return i?.let { startSettings(it) } ?: false
         }
 
+        // Home settings, "Remote and keeping alive": switches that the Android side reads (all default on).
+        @JavascriptInterface
+        fun flag(key: String): Boolean =
+            key in FLAGS && getSharedPreferences("couchtv", MODE_PRIVATE).getBoolean(key, true)
+
+        @JavascriptInterface
+        fun setFlag(key: String, on: Boolean): Boolean {
+            if (key !in FLAGS) return false
+            if (key == "watch_keepalive") WatchKeeper.setEnabled(this@MainActivity, on)
+            else getSharedPreferences("couchtv", MODE_PRIVATE).edit().putBoolean(key, on).apply()
+            if (key == "mic_ask" && on) KeyWatch.ensure(this@MainActivity)
+            return true
+        }
+
         // The saved copy has its own web storage, so the page keeps what it needs offline here.
         @JavascriptInterface
         fun keep(key: String, value: String) {
@@ -819,6 +969,11 @@ class MainActivity : Activity() {
     // The framework's own result callback (this app has no AndroidX, so no result API).
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == ASK_LISTEN) {
+            val heard = if (resultCode == RESULT_OK) data?.getStringArrayListExtra(android.speech.RecognizerIntent.EXTRA_RESULTS)?.firstOrNull().orEmpty() else ""
+            js("window.AskUI && AskUI.heard($listenId, ${JSONObject.quote(heard)})")
+            return
+        }
         if (requestCode == HomeRole.REQUEST) { js("window.tv && tv.homeAnswered && tv.homeAnswered(" + HomeRole.held(this) + ")"); return }
         if (requestCode != PICK_PHOTOS) return
         val uris = mutableListOf<android.net.Uri>()

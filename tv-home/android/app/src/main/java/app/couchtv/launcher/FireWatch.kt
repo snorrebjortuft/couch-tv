@@ -51,7 +51,7 @@ class FireWatch : AccessibilityService() {
     private var otherAt = 0L
     private val recheck = Runnable {
         recheckPending = false
-        if (shouldRecheckBringBack(stockInFront, stockAt, ownAt, otherAt) && !CrashGuard.standingAside(this)) bringBack()
+        if (shouldRecheckBringBack(stockInFront, stockAt, ownAt, otherAt) && !CrashGuard.standingAside(this) && SystemClock.elapsedRealtime() >= restUntil) bringBack()
     }
 
     override fun onInterrupt() {}
@@ -66,7 +66,20 @@ class FireWatch : AccessibilityService() {
         return true
     }
 
+    /**
+     * The on-TV app's server (the phone remote, port 5400) is ended by TVs that clear apps in the background (a TCL
+     * does). This watch is always running, so every few minutes it looks whether that server answers on this TV and,
+     * if the on-TV app is installed but silent, asks it to start again. Nothing is read or sent beyond the ping.
+     */
+    private val keepOnTv = object : Runnable {
+        override fun run() {
+            Thread { runCatching { OnTvKeeper.check(this@FireWatch) } }.start()
+            handler.postDelayed(this, ON_TV_CHECK_MS)
+        }
+    }
+
     override fun onServiceConnected() {
+        handler.removeCallbacks(keepOnTv); handler.postDelayed(keepOnTv, 20_000L)
         connected = true
         // Key filtering is switched on at run time and only on Xiaomi, so no other TV sees key presses here.
         if (isXiaomi()) runCatching {
@@ -91,6 +104,7 @@ class FireWatch : AccessibilityService() {
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
+        handler.removeCallbacks(keepOnTv)
         connected = false
         handler.removeCallbacks(recheck)
         recheckPending = false
@@ -115,6 +129,7 @@ class FireWatch : AccessibilityService() {
         amazonInFront = stockInFront && e.packageName?.toString() == AMAZON_HOME
         if (!stockInFront) return
         if (CrashGuard.standingAside(this)) return
+        if (SystemClock.elapsedRealtime() < restUntil) return   // BACK was held: the TV's own home stays for a moment
         val wait = DEBOUNCE_MS - (System.currentTimeMillis() - last)
         if (wait > 0) {
             // Skipped as a repeat press. Some Google TVs (seen on a Xiaomi) keep the Google home as the
@@ -182,6 +197,7 @@ class FireWatch : AccessibilityService() {
         override fun onReceive(c: Context, i: Intent) {
             if (i.action == Intent.ACTION_MY_PACKAGE_REPLACED) CrashGuard.reset(c)   // a new version gets a fresh try
             runCatching { ensure(c) }
+            runCatching { WatchKeeper.schedule(c) }
         }
     }
 
@@ -189,6 +205,10 @@ class FireWatch : AccessibilityService() {
         /** Set while Android has this service bound. */
         @Volatile var connected = false
         private const val FRONT_CHECK_MS = 800L   // Android 10: how long to wait before checking the move worked
+        @Volatile private var restUntil = 0L
+        /** Hold BACK on the home: the TV's own home is allowed to stay in front for [ms]. */
+        fun restFor(ms: Long) { restUntil = SystemClock.elapsedRealtime() + ms }
+        private const val ON_TV_CHECK_MS = 4 * 60_000L
         private const val DEBOUNCE_MS = 1200L   // one jump per press, not one per event
         private const val BOOT_WINDOW_MS = 2 * 60_000L
 
@@ -316,6 +336,7 @@ class FireWatch : AccessibilityService() {
 
         /** Puts the watcher back on, only where a computer granted secure settings and the TV has a stock home. */
         fun ensure(c: Context) {
+            runCatching { KeyWatch.ensure(c) }   // the mic button, where the on-TV app is installed
             if (c.checkSelfPermission("android.permission.WRITE_SECURE_SETTINGS") != PackageManager.PERMISSION_GRANTED) return
             if (STOCK_HOMES.none { p -> runCatching { c.packageManager.getPackageInfo(p, 0) }.isSuccess }) return
             runCatching {

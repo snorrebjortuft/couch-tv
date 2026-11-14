@@ -1,5 +1,6 @@
 package dev.couchtv.ontv
 
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -80,7 +81,25 @@ object Ask {
             JSONObject().put("app", str("App id or Android package")), listOf("app")),
         AskTool("key", "Press a remote key: up, down, left, right, ok, back, home, play_pause, volume_up, volume_down, mute.",
             JSONObject().put("key", str("Key name")), listOf("key")),
-        AskTool("now", "What is on the TV right now.", JSONObject(), emptyList()))
+        AskTool("now", "What is on the TV right now.", JSONObject(), emptyList()),
+        AskTool("volume", "Change the TV volume: up, down or mute, or set a level from 0 to 100.",
+            JSONObject().put("action", str("up, down, mute")).put("steps", int()).put("level", int()), emptyList()),
+        AskTool("sleep_timer", "Pause what is playing and turn the TV off after a number of minutes. Zero cancels a timer.",
+            JSONObject().put("minutes", int()), listOf("minutes")),
+        AskTool("power", "Turn the TV off now (it stays reachable on the network).", JSONObject(), emptyList()),
+        AskTool("suggest", "Offer two to four specific shows or films as buttons the person can tap to start them. Use this for any suggestion or recommendation instead of listing titles in your reply.",
+            JSONObject().put("items", JSONObject().put("type", "array").put("description", "The suggestions")
+                .put("items", JSONObject().put("type", "object")
+                    .put("properties", JSONObject().put("title", str("Show or film name")).put("service", str("App id from the list that can play it, for example netflix")))
+                    .put("required", JSONArray().put("title")))), listOf("items")))
+
+    private val HOME_TOOLS = listOf(
+        AskTool("home_list", "List the lights, switches, fans, scenes, scripts, air conditioners and blinds in the house with their current state. Call this first when you need an entity id.",
+            JSONObject(), emptyList()),
+        AskTool("home_do", "Switch something in the house. action is on, off, toggle or set. For set give value: brightness 0 to 100 for a light, temperature in degrees for air conditioning, position 0 to 100 for a blind. Scenes and scripts only take on.",
+            JSONObject().put("entity_id", str("From home_list, for example light.living_room")).put("action", str("on, off, toggle or set")).put("value", int()), listOf("entity_id", "action")))
+
+    private fun tools() = if (HomeAssistant.ready) TOOLS + HOME_TOOLS else TOOLS
 
     fun ask(text: String, who: String?): JSONObject {
         val cfg = config()
@@ -88,11 +107,17 @@ object Ask {
         val started = System.currentTimeMillis()
         val system = "You control a TV through tools. Do what the person asks with the fewest tool calls, then reply in one or two short plain sentences. " +
             "Apps on this TV: ${installedApps()}. Only open apps from this list. " +
-            "If the person asks for a suggestion or recommendation, do not use tools: reply with two or three specific titles, each with one app from the list above that could play it. Never name an app that is not in the list. " +
+            "If the person asks for a suggestion or recommendation, call the suggest tool once with two to four specific titles, each with one app id from the list above that could play it, then reply with one short sentence introducing them. Never name an app that is not in the list. " +
+            "You can also change the volume, set or cancel the sleep timer, and turn the TV off with the tools. " +
+            (if (HomeAssistant.ready) "You can also switch things in the house (lights, switches, fans, scenes, air conditioning, blinds) with home_list and home_do. Call home_list once to find the exact entity id, then home_do. You cannot open locks, doors or garage doors. " else "") +
+            "Reply in plain text only: no markdown, no asterisks, no bullet lists. " +
             "If something fails, try at most one other way, then say plainly what did not work. " +
             "Country: ${Store.country()}." + (who?.let { " Watching: $it." } ?: "")
-        val out = AskWire.run(AskWire.chat(cfg, system, TOOLS), text, { url, headers, body -> call(cfg, url, headers, body) }, { name, a -> runTool(name, a, who) })
-        return JSONObject().put("ok", true).put("reply", out.reply).put("actions", out.actions)
+        val options = JSONArray()
+        val out = AskWire.run(AskWire.chat(cfg, system, tools()), text, { url, headers, body -> call(cfg, url, headers, body) }, { name, a ->
+            if (name == "suggest") collectSuggestions(a, options) else runTool(name, a, who)
+        }, stopAfter = setOf("suggest"))
+        return JSONObject().put("ok", true).put("reply", out.reply).put("actions", out.actions).put("options", options)
             .put("seconds", (System.currentTimeMillis() - started) / 1000.0)
     }
 
@@ -109,11 +134,46 @@ object Ask {
             .ifEmpty { "unknown" }
     } catch (e: Exception) { "unknown" }
 
+    /** Suggestions become tap buttons on the phone: each one starts its show when pressed (never more than four). */
+    private fun collectSuggestions(a: JSONObject, into: JSONArray): String {
+        val items = a.optJSONArray("items") ?: return "no items"
+        for (i in 0 until items.length()) {
+            if (into.length() >= 4) break
+            val item = items.optJSONObject(i) ?: continue
+            val title = item.optString("title").trim().take(80)
+            if (title.isEmpty()) continue
+            val service = item.optString("service").trim().ifEmpty { null }
+            val app = service?.let { Apps.BY_ID[it]?.name }
+            val play = JSONObject().put("title", title)
+            if (service != null) play.put("service", service)
+            into.put(JSONObject().put("label", if (app != null) "$title · $app" else title).put("text", title).put("play", play))
+        }
+        return "shown as buttons"
+    }
+
     private fun runTool(name: String, a: JSONObject, who: String?): String = when (name) {
         "play" -> Finder.play(a.getString("title"), a.optInt("season").takeIf { it > 0 }, a.optInt("episode").takeIf { it > 0 }, a.optString("service").ifEmpty { null }, who).toString()
         "launch" -> { val app = Apps.BY_ID[a.getString("app")]; Tv.launchPackage(app?.pkg ?: a.getString("app")); "opened" }
         "key" -> Tv.key(a.getString("key"))
         "now" -> Now.payload().toString()
+        "volume" -> {
+            if (a.has("level")) Tv.setLevel(a.getInt("level"))
+            else {
+                val code = mapOf("up" to "KEYCODE_VOLUME_UP", "down" to "KEYCODE_VOLUME_DOWN", "mute" to "KEYCODE_VOLUME_MUTE")[a.optString("action")]
+                    ?: throw IllegalArgumentException("action must be up, down or mute, or give a level")
+                val steps = if (code.endsWith("MUTE")) 1 else a.optInt("steps", 3).coerceIn(1, 20)
+                repeat(steps) { Tv.volumeKey(code); Thread.sleep(80) }
+            }
+            JSONObject(Tv.volume()).toString()
+        }
+        "sleep_timer" -> {
+            val min = a.optInt("minutes", 0).coerceIn(0, 600)
+            App.setSleep(if (min > 0) System.currentTimeMillis() + min * 60_000L else null)
+            if (min > 0) "the TV turns off in $min minutes" else "sleep timer cancelled"
+        }
+        "power" -> { Tv.powerOff(); "turned off" }
+        "home_list" -> if (HomeAssistant.ready) HomeAssistant.list() else throw IllegalArgumentException("Home Assistant is not set up")
+        "home_do" -> if (HomeAssistant.ready) HomeAssistant.act(a.getString("entity_id"), a.getString("action"), a) else throw IllegalArgumentException("Home Assistant is not set up")
         else -> throw IllegalArgumentException("unknown tool $name")
     }
 

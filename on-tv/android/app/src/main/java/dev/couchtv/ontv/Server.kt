@@ -314,7 +314,7 @@ class Server(private val ctx: Context, port: Int) : NanoWSD(port) {
         when (state) {
             "on" -> if (!Tv.powerOn()) throw ApiError(503, "The TV app cannot wake a sleeping TV. Turn it on with its own remote.")
             "off" -> if (Tv.isOn) Tv.powerOff()
-            "toggle" -> if (Tv.isOn) Tv.powerOff() else if (!Tv.powerOn()) throw ApiError(503, "The TV app cannot wake a sleeping TV.")
+            "toggle" -> if (Tv.screenOff) Tv.powerOn() else if (Tv.isOn) Tv.powerOff() else if (!Tv.powerOn()) throw ApiError(503, "The TV app cannot wake a sleeping TV.")
             else -> throw ApiError(400, "state must be on, off or toggle")
         }
         Now.push()
@@ -362,7 +362,8 @@ class Server(private val ctx: Context, port: Int) : NanoWSD(port) {
         .put("settings", Store.readJson("home-settings.json") as? JSONObject ?: JSONObject())
         .put("updated", Store.str("home_settings_updated") ?: JSONObject.NULL)
         .put("people", Store.people()).put("weather", Store.weather()).put("country", Store.country()).put("tv_name", Store.tvName())
-        .put("ask", Ask.status())
+        .put("ask", Ask.status()).put("home_assistant", HomeAssistant.status())
+        .put("off_mode", Tv.offMode).put("home_app", Tv.hasPackage("app.couchtv.launcher"))
         .put("phones", Auth.phoneCount()).put("port", Store.port).put("adb", JSONObject(Adb.status()))
         .put("skip_watch_next", JSONArray(Store.skipWatchNext().sorted())).put("watch_next_per_app", Store.watchNextPerApp())
         .put("watch_next", JSONObject().put("granted", WatchNext.granted()).put("listed", WatchNext.listed()))
@@ -414,6 +415,7 @@ class Server(private val ctx: Context, port: Int) : NanoWSD(port) {
     }
 
     private fun saveSettings(b: JSONObject) {
+        HomeAssistant.save(b)
         Ask.save(b)   // first: a wrong Ask setting answers 400 before anything else in the request is saved
         b.optJSONObject("settings")?.let {
             if (it.toString().length > 32_000) throw ApiError(413, "settings are too big")
@@ -452,6 +454,7 @@ class Server(private val ctx: Context, port: Int) : NanoWSD(port) {
             Store.putStr("inputs", clean.toString())
             pinInputsInOrder(clean)
         }
+        b.optString("off_mode").takeIf { it == "standby" || it == "screen_off" }?.let { Store.putStr("off_mode", it) }
         b.optString("country").takeIf { Regex("[A-Z]{2}").matches(it) }?.let { Store.putStr("country", it) }
         b.optString("tv_name").trim().takeIf { it.isNotEmpty() }?.let { Store.putStr("tv_name", it.take(30)) }
         if (b.has("patchwall_replace") && FireHome.isXiaomi) {

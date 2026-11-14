@@ -28,6 +28,10 @@
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
 
     <!-- See every app that has a TV launcher entry, so the fallback grid and app tiles can list them. -->
+    <uses-permission android:name="dev.couchtv.ontv.permission.ASK" />
+    <!-- Ask listens with the TV's speech recognizer only while someone opened Ask and pressed the mic. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
     <queries>
         <intent>
             <action android:name="android.intent.action.MAIN" />
@@ -40,6 +44,11 @@
         <package android:name="com.amazon.venezia" />
         <package android:name="com.google.android.apps.tv.launcherx" />
         <package android:name="com.google.android.tvlauncher" />
+        <!-- The on-TV app: its Ask screen is opened from the Ask quick button. -->
+        <package android:name="dev.couchtv.ontv" />
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.HOME" />
@@ -169,6 +178,11 @@
             </intent-filter>
             <meta-data android:name="android.media.tv.input" android:resource="@xml/tcl_placeholder_input" />
         </service>
+        <!-- Puts the Home button watch back on if the TV ended the app in the background (WatchKeeper.kt). -->
+        <service
+            android:name=".WatchKeeper"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
         <receiver android:name=".FireWatch$Restore" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
