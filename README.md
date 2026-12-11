@@ -19,6 +19,20 @@
   &nbsp;·&nbsp; <a href="docs/UPDATES.md">What's new</a>
 </b></p>
 
+## About this version
+
+This is [snorrebjortuft](https://github.com/snorrebjortuft)'s version of couch-tv, based on
+[Seagey/couch-tv](https://github.com/Seagey/couch-tv) (MIT licence, see [LICENSE](LICENSE)).
+It also includes features from Giray Güclü's fork (gi4vr). On top of the original it adds:
+
+- **Ask on the TV:** open Ask with the remote's microphone key, with live speech and suggestion cards.
+- **Home Assistant from Ask:** switch lights, scenes, air conditioning and blinds.
+- **Off mode:** standby or screen off, with a Back-hold escape.
+- **Keepalive:** keeps the phone remote's server running, with a real HTTP check and restart.
+- **Home settings switches** for the mic key, Back-hold and the two keepalives.
+
+Links to releases and the setup website below point to the original project.
+
 ## Get started
 
 1. **With your AI agent, the easiest way.** Open this folder in Claude Code (or any coding agent)
